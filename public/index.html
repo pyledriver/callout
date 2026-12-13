@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Callouts</title>
+<style>
+  :root {
+    --bg: #0f141b; --panel: #171e28; --text: #f1ece0; --muted: #8b97a8;
+    --accent: #e8c26a; --ok: #7fc8a9; --err: #e5846f;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", system-ui, sans-serif;
+    display: grid; grid-template-rows: auto 1fr auto auto; gap: 1rem;
+    padding: 1rem 1.5rem 1.25rem;
+  }
+  header { display: flex; align-items: center; gap: 1rem; }
+  #status { color: var(--muted); font-size: 1rem; flex: 1; }
+  #status.live { color: var(--ok); }
+  #status.error { color: var(--err); }
+  button {
+    font: inherit; font-weight: 600; color: var(--text); background: var(--panel);
+    border: 1px solid #2c3746; border-radius: 6px; padding: .55rem 1.1rem; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); color: #1b1608; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  main { display: grid; place-items: center; min-height: 0; }
+  #current {
+    font-size: clamp(5rem, 24vw, 20rem); font-weight: 800; line-height: 1;
+    letter-spacing: .04em; text-align: center; word-break: break-word;
+  }
+  #current.empty { color: #2a3443; font-size: clamp(2rem, 6vw, 4rem); font-weight: 600; letter-spacing: 0; }
+  #current.flash { animation: flash .5s ease-out; }
+  @keyframes flash { from { color: var(--accent); } to { color: var(--text); } }
+  @media (prefers-reduced-motion: reduce) { #current.flash { animation: none; } }
+  #history { display: flex; gap: .6rem; flex-wrap: wrap; min-height: 2.4rem; }
+  #history span {
+    background: var(--panel); border-radius: 6px; padding: .3rem .8rem;
+    font-size: 1.4rem; font-weight: 600; color: var(--muted);
+  }
+  #heard { color: var(--muted); font-size: .95rem; min-height: 1.3rem; }
+</style>
+</head>
+<body>
+<header>
+  <button id="start" class="primary">Start listening</button>
+  <div id="status">Not listening</div>
+  <button id="clear">Clear</button>
+</header>
+<main><div id="current" class="empty">No callout yet</div></main>
+<div id="history" aria-label="Recent callouts"></div>
+<div id="heard"></div>
+
+<script src="/vendor/vosk.js"></script>
+<script>
+// ---- Vocabulary: spoken word -> displayed text. Must exist in the Vosk model. ----
+const WORDS = {
+  one: '1', two: '2', three: '3', four: '4', five: '5', six: '6',
+  boss: 'Boss', wall: 'Wall', spawn: 'Spawn',
+};
+const TRIGGER_FIRST = 'call', TRIGGER_SECOND = 'out';
+const CLEAR_WORD = 'clear';
+const PENDING_MS = 4000;   // "callout" then a pause: accept the next phrase as the content
+const HISTORY_MAX = 6;
+
+const $ = (id) => document.getElementById(id);
+const current = $('current'), historyEl = $('history'), statusEl = $('status'), heardEl = $('heard');
+let history = [];
+let pendingUntil = 0;
+
+function setStatus(text, cls = '') { statusEl.textContent = text; statusEl.className = cls; }
+
+function show(text) {
+  if (history[0] !== text && current.textContent && !current.classList.contains('empty')) {
+    history.unshift(current.textContent);
+    history = history.slice(0, HISTORY_MAX);
+  }
+  current.textContent = text;
+  current.classList.remove('empty', 'flash');
+  void current.offsetWidth;            // restart the flash animation
+  current.classList.add('flash');
+  renderHistory();
+}
+
+function renderHistory() {
+  historyEl.replaceChildren(...history.map((t) => Object.assign(document.createElement('span'), { textContent: t })));
+}
+
+function clearAll() {
+  history = []; pendingUntil = 0;
+  current.textContent = 'No callout yet';
+  current.className = 'empty';
+  renderHistory();
+}
+
+// Turn a final transcript into actions. Handles several "call out" phrases in one utterance.
+function handleText(text) {
+  const tokens = text.split(/\s+/).filter((t) => t && t !== '[unk]');
+  const segments = [];
+  let seg = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const isTrigger = (tokens[i] === TRIGGER_FIRST && tokens[i + 1] === TRIGGER_SECOND) || tokens[i] === 'callout';
+    if (isTrigger) {
+      seg = []; segments.push(seg);
+      if (tokens[i] === TRIGGER_FIRST) i++;
+    } else if (seg) seg.push(tokens[i]);
+    else if (Date.now() < pendingUntil) { seg = []; segments.push(seg); seg.push(tokens[i]); }
+  }
+  for (const words of segments) {
+    if (words.includes(CLEAR_WORD)) { clearAll(); continue; }
+    const out = words.map((w) => WORDS[w]).filter(Boolean);
+    if (out.length) { show(out.join(' ')); pendingUntil = 0; }
+    else pendingUntil = Date.now() + PENDING_MS;
+  }
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    setStatus('Loading speech model (a few seconds)...');
+    const model = await Vosk.createModel('/model.tar.gz');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: false,
+      audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+    });
+    const ctx = new AudioContext();
+    const phrases = ['call out ' + Object.keys(WORDS).join(' ') + ' ' + CLEAR_WORD, '[unk]'];
+    const rec = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(phrases));
+    rec.on('result', (m) => { const t = m.result.text; if (t) { heardEl.textContent = 'Heard: ' + t; handleText(t); } });
+    rec.on('partialresult', (m) => { if (m.result.partial) heardEl.textContent = 'Hearing: ' + m.result.partial; });
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = (e) => { try { rec.acceptWaveform(e.inputBuffer); } catch (_) {} };
+    const src = ctx.createMediaStreamSource(stream);
+    src.connect(node); node.connect(ctx.destination);
+    setStatus('Listening. Say "callout one four", "callout boss", "callout clear"', 'live');
+  } catch (err) {
+    console.error(err);
+    const msg = /model|fetch|404/i.test(String(err))
+      ? 'Speech model not found. Run "npm run setup" and reload.'
+      : 'Could not start: ' + (err.message || err);
+    setStatus(msg, 'error');
+    $('start').disabled = false;
+  }
+}
+
+$('start').addEventListener('click', start);
+$('clear').addEventListener('click', clearAll);
+</script>
+</body>
+</html>

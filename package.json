@@ -1,0 +1,12 @@
+{
+  "name": "callout-display",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "setup": "node setup.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "vosk-browser": "0.0.8"
+  }
+}
