@@ -5,8 +5,5 @@
   "scripts": {
     "setup": "node setup.js",
     "start": "node server.js"
-  },
-  "dependencies": {
-    "vosk-browser": "0.0.8"
   }
 }
