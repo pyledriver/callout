@@ -27,9 +27,15 @@
         color: var(--text);
         font-family: "Segoe UI", system-ui, sans-serif;
         display: grid;
-        grid-template-rows: auto 1fr auto auto;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr) auto auto;
         gap: 1rem;
         padding: 1rem 1.5rem 1.25rem;
+        overflow: hidden;
+      }
+      /* Chroma-key background for OBS. Off by default; toggled by the button. */
+      body.green {
+        background: #00ff00;
       }
       header {
         display: flex;
@@ -41,8 +47,14 @@
         font-size: 1rem;
         flex: 1;
       }
+      body.green #status {
+        color: #0f141b;
+      }
       #status.live {
         color: var(--ok);
+      }
+      body.green #status.live {
+        color: #0a3d22;
       }
       #status.error {
         color: var(--err);
@@ -69,6 +81,10 @@
         color: #1b1608;
         border-color: var(--accent);
       }
+      button[aria-pressed="true"] {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
       button:disabled {
         opacity: 0.5;
         cursor: default;
@@ -76,21 +92,28 @@
       main {
         display: grid;
         place-items: center;
+        min-width: 0;
         min-height: 0;
+        overflow: hidden;
       }
+      /* Font size is set by fitText() in the script so the text always fills
+         the available space on a single line. */
       #current {
-        font-size: clamp(5rem, 24vw, 20rem);
+        font-size: 5rem;
         font-weight: 800;
         line-height: 1;
         letter-spacing: 0.04em;
         text-align: center;
-        word-break: break-word;
+        white-space: nowrap;
       }
       #current.empty {
         color: #2a3443;
         font-size: clamp(2rem, 6vw, 4rem);
         font-weight: 600;
         letter-spacing: 0;
+      }
+      body.green #current.empty {
+        color: #00c800;
       }
       #current.flash {
         animation: flash 0.5s ease-out;
@@ -127,17 +150,53 @@
         font-size: 0.95rem;
         min-height: 1.3rem;
       }
+      body.green #heard {
+        color: #0f141b;
+      }
+      /* Callout-only mode: hide everything except the callout (for OBS capture). */
+      body.only {
+        grid-template-rows: minmax(0, 1fr);
+        padding: 0.5rem;
+      }
+      body.only header,
+      body.only #history,
+      body.only #heard {
+        display: none;
+      }
+      body.only #current.empty {
+        visibility: hidden;
+      }
+      #hint {
+        position: fixed;
+        bottom: 0.75rem;
+        left: 50%;
+        transform: translateX(-50%);
+        background: var(--panel);
+        color: var(--muted);
+        padding: 0.4rem 0.9rem;
+        border-radius: 6px;
+        font-size: 0.95rem;
+        opacity: 0;
+        transition: opacity 0.3s;
+        pointer-events: none;
+      }
+      #hint.show {
+        opacity: 1;
+      }
     </style>
   </head>
   <body>
     <header>
       <button id="start" class="primary">Start listening</button>
       <div id="status">Not listening</div>
+      <button id="only">Callout only</button>
+      <button id="green" aria-pressed="false">Green screen</button>
       <button id="clear">Clear</button>
     </header>
     <main><div id="current" class="empty">No callout yet</div></main>
     <div id="history" aria-label="Recent callouts"></div>
     <div id="heard"></div>
+    <div id="hint">Press Esc or double-click to show controls</div>
 
     <script src="vendor/vosk.js"></script>
     <script>
@@ -152,6 +211,11 @@
         boss: "Boss",
         wall: "Wall",
         spawn: "Spawn",
+        dark: "Dark",
+        light: "Light",
+        front: "Front",
+        left: "Left",
+        right: "Right",
       };
       const TRIGGER_FIRST = "call",
         TRIGGER_SECOND = "out";
@@ -172,6 +236,25 @@
         statusEl.className = cls;
       }
 
+      // Scale the callout so it fills the space available, on one line.
+      // Measure at a reference size, then scale to fit both width and height.
+      function fitText() {
+        if (current.classList.contains("empty")) {
+          current.style.fontSize = ""; // placeholder uses its own CSS size
+          return;
+        }
+        const box = current.parentElement;
+        const maxW = box.clientWidth,
+          maxH = box.clientHeight;
+        if (!maxW || !maxH) return;
+        const REF = 100;
+        current.style.fontSize = REF + "px";
+        const r = current.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        const scale = Math.min(maxW / r.width, maxH / r.height) * 0.96;
+        current.style.fontSize = Math.max(8, Math.floor(REF * scale)) + "px";
+      }
+
       function show(text) {
         if (
           history[0] !== text &&
@@ -183,6 +266,7 @@
         }
         current.textContent = text;
         current.classList.remove("empty", "flash");
+        fitText();
         void current.offsetWidth; // restart the flash animation
         current.classList.add("flash");
         renderHistory();
@@ -201,6 +285,7 @@
         pendingUntil = 0;
         current.textContent = "No callout yet";
         current.className = "empty";
+        fitText();
         renderHistory();
       }
 
@@ -329,6 +414,41 @@
       }
 
       startBtn.addEventListener("click", () => (session ? stop() : start()));
+      $("clear").addEventListener("click", clearAll);
+
+      // Green screen toggle (off by default).
+      const greenBtn = $("green");
+      greenBtn.addEventListener("click", () => {
+        const on = document.body.classList.toggle("green");
+        greenBtn.setAttribute("aria-pressed", String(on));
+      });
+
+      // Callout-only mode: hides the controls, history and "Heard" line.
+      // Enter with the button or the H key; leave with Esc, H, or a double-click.
+      const hintEl = $("hint");
+      let hintTimer;
+      function setCalloutOnly(on) {
+        document.body.classList.toggle("only", on);
+        clearTimeout(hintTimer);
+        hintEl.classList.toggle("show", on);
+        if (on)
+          hintTimer = setTimeout(() => hintEl.classList.remove("show"), 3000);
+        fitText();
+      }
+      const isOnly = () => document.body.classList.contains("only");
+      $("only").addEventListener("click", () => setCalloutOnly(true));
+      document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === "Escape") setCalloutOnly(false);
+        else if (e.key === "h" || e.key === "H") setCalloutOnly(!isOnly());
+      });
+      document.addEventListener("dblclick", () => {
+        if (isOnly()) setCalloutOnly(false);
+      });
+
+      // Refit whenever the space for the callout changes (window resize, history wrapping).
+      new ResizeObserver(fitText).observe(current.parentElement);
+      window.addEventListener("resize", fitText);
     </script>
   </body>
 </html>
